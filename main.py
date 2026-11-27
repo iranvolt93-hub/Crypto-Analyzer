@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 Crypto / Global Gold / Iran 18K Gold Telegram Analyzer
-MARKET AI v21.0 PRO — Candlestick + Chart Patterns + Fibonacci + Pivots + VSA + Confluence
+MARKET AI v21.1 PRO — Balanced MTF Signals + Risk Management
 """
 
 import os, re, sqlite3, shutil, asyncio, logging, time, json
@@ -21,13 +21,98 @@ from telegram.ext import (Application, CommandHandler, MessageHandler,
                           CallbackQueryHandler, ContextTypes, filters)
 
 # ═════════ PRO ANALYSIS IMPORTS ═════════
-from pro_analysis import (
-    detect_candlestick_patterns, detect_chart_patterns,
-    fibonacci_levels, pivot_points, pivot_point_multi,
-    cluster_support_resistance, volume_analysis,
-    correlation_with_btc, confluence_score,
-    position_sizing, risk_reward_targets,
-)
+try:
+    from pro_analysis import (
+        detect_candlestick_patterns, detect_chart_patterns,
+        fibonacci_levels, pivot_points, pivot_point_multi,
+        cluster_support_resistance, volume_analysis,
+        correlation_with_btc, confluence_score,
+        position_sizing, risk_reward_targets,
+    )
+except ImportError:
+    # Self-contained compatibility layer. If pro_analysis.py is deployed beside main.py,
+    # the full module above is used; otherwise the bot still starts with transparent,
+    # price/volume-derived supporting analysis rather than crashing at import time.
+    def _pa_frame(df):
+        return df is not None and len(df) >= 25 and all(k in df.columns for k in ("high", "low", "close"))
+
+    def detect_candlestick_patterns(df):
+        if not _pa_frame(df) or len(df) < 3: return []
+        x=df.tail(3).reset_index(drop=True); o=float(x.open.iloc[-1]) if "open" in x else float(x.close.iloc[-2])
+        c=float(x.close.iloc[-1]); h=float(x.high.iloc[-1]); l=float(x.low.iloc[-1])
+        body=abs(c-o); span=max(h-l,1e-12); lower=min(o,c)-l; upper=h-max(o,c)
+        out=[]
+        if c>o and lower>body*1.8 and upper<body*0.8:
+            out.append({"name_fa":"چکش صعودی احتمالی","bias":"BULLISH","desc":"سایه پایینی بلند؛ نیازمند تأیید کندل بعدی"})
+        elif c<o and upper>body*1.8 and lower<body*0.8:
+            out.append({"name_fa":"ستاره نزولی احتمالی","bias":"BEARISH","desc":"سایه بالایی بلند؛ نیازمند تأیید کندل بعدی"})
+        elif c>o and float(x.close.iloc[-2])<float(x.open.iloc[-2]) and c>=float(x.open.iloc[-2]) and o<=float(x.close.iloc[-2]):
+            out.append({"name_fa":"پوشای صعودی","bias":"BULLISH","desc":"بدنه کندل جاری بدنه قبلی را پوشانده است"})
+        elif c<o and float(x.close.iloc[-2])>float(x.open.iloc[-2]) and o>=float(x.close.iloc[-2]) and c<=float(x.open.iloc[-2]):
+            out.append({"name_fa":"پوشای نزولی","bias":"BEARISH","desc":"بدنه کندل جاری بدنه قبلی را پوشانده است"})
+        return out
+
+    def detect_chart_patterns(df):
+        if not _pa_frame(df) or len(df)<40: return []
+        c=pd.to_numeric(df.close,errors="coerce").dropna(); a=float(c.iloc[-1]); ma=float(c.tail(20).mean()); old=float(c.iloc[-20:].head(5).mean())
+        if a>ma and ma>old: return [{"name_fa":"ساختار صعودی کوتاه‌مدت","bias":"BULLISH","strength":58,"desc":"میانگین کوتاه‌مدت بالاتر از بخش ابتدایی بازه است"}]
+        if a<ma and ma<old: return [{"name_fa":"ساختار نزولی کوتاه‌مدت","bias":"BEARISH","strength":58,"desc":"میانگین کوتاه‌مدت پایین‌تر از بخش ابتدایی بازه است"}]
+        return []
+
+    def fibonacci_levels(df):
+        if not _pa_frame(df): return {}
+        hi=float(pd.to_numeric(df.high,errors="coerce").tail(100).max()); lo=float(pd.to_numeric(df.low,errors="coerce").tail(100).min()); cur=float(df.close.iloc[-1]); span=hi-lo
+        if span<=0:return {}
+        levels=[{"ratio":r,"value":hi-span*r,"distance_pct":abs(cur-(hi-span*r))/cur*100 if cur else 999} for r in (0.236,0.382,0.5,0.618,0.786)]
+        return {"levels":levels,"nearest":min(levels,key=lambda z:z["distance_pct"])}
+
+    def pivot_points(df):
+        if not _pa_frame(df): return {}
+        h=float(df.high.iloc[-2] if len(df)>1 else df.high.iloc[-1]); l=float(df.low.iloc[-2] if len(df)>1 else df.low.iloc[-1]); c=float(df.close.iloc[-2] if len(df)>1 else df.close.iloc[-1]); p=(h+l+c)/3
+        return {"pivot":p,"r1":2*p-l,"s1":2*p-h,"r2":p+(h-l),"s2":p-(h-l)}
+
+    def pivot_point_multi(df): return {"standard":pivot_points(df)}
+
+    def cluster_support_resistance(df):
+        if not _pa_frame(df): return {}
+        cur=float(df.close.iloc[-1]); lows=pd.to_numeric(df.low,errors="coerce").tail(80); highs=pd.to_numeric(df.high,errors="coerce").tail(80)
+        supports=[float(v) for v in lows.nsmallest(3).tolist() if v<cur]
+        resistances=[float(v) for v in highs.nlargest(3).tolist() if v>cur]
+        return {"supports":[{"level":v,"touches":1} for v in supports],"resistances":[{"level":v,"touches":1} for v in resistances]}
+
+    def volume_analysis(df):
+        if df is None or "volume" not in df or len(df)<20:return {}
+        v=pd.to_numeric(df.volume,errors="coerce"); avg=float(v.tail(20).mean()); ratio=float(v.iloc[-1]/avg) if avg>0 else 1.0
+        c=float(df.close.iloc[-1]); prev=float(df.close.iloc[-2]); verdict="BUYING_PRESSURE" if ratio>1.2 and c>prev else "SELLING_PRESSURE" if ratio>1.2 and c<prev else "NEUTRAL"
+        return {"verdict":verdict,"vsa":"NONE","volume_ratio":ratio,"obv_divergence":"NONE"}
+
+    def correlation_with_btc(df, btc_df):
+        try:
+            if df is None or btc_df is None or len(df)<25 or len(btc_df)<25:return None
+            a=pd.to_numeric(df.close,errors="coerce").pct_change().dropna(); b=pd.to_numeric(btc_df.close,errors="coerce").pct_change().dropna(); n=min(len(a),len(b)); corr=float(a.tail(n).reset_index(drop=True).corr(b.tail(n).reset_index(drop=True)))
+            return {"correlation":corr,"verdict":"همبستگی مثبت" if corr>0.5 else "همبستگی منفی" if corr<-.5 else "همبستگی ضعیف/متوسط"}
+        except Exception:return None
+
+    def confluence_score(ta=None,candles=None,patterns=None,fib=None,pivots=None,vol=None,sr=None):
+        scores=[]
+        if ta:
+            scores.append(65 if ta.get("trend") in ("BULLISH","BULLISH_WEAK") else 45 if ta.get("trend")=="NEUTRAL" else 30)
+            scores.append(65 if float(ta.get("macd_hist",0) or 0)>0 else 35)
+            scores.append(65 if 40<=float(ta.get("rsi",50) or 50)<=70 else 40)
+        if candles: scores.append(65 if any(x.get("bias")=="BULLISH" for x in candles) else 45)
+        if patterns: scores.append(65 if any(x.get("bias")=="BULLISH" for x in patterns) else 45)
+        if vol: scores.append(65 if vol.get("verdict")=="BUYING_PRESSURE" else 48)
+        score=int(round(sum(scores)/len(scores))) if scores else 50
+        bias="BULLISH" if score>=60 else "BEARISH" if score<=40 else "NEUTRAL"
+        return {"score":score,"bias":bias,"layers":[{"layer":"روند/مومنتوم","score":float(v)} for v in scores[:6]]}
+
+    def position_sizing(entry,stop,account_size=1000.0,risk_pct=1.0,atr=0.0):
+        risk=abs(float(entry)-float(stop)); budget=float(account_size)*float(risk_pct)/100.0; qty=budget/risk if risk>0 else 0.0
+        return {"quantity":qty,"position_value":qty*float(entry),"max_loss":budget,"risk_pct_per_unit":risk/float(entry)*100 if entry else 0.0}
+
+    def risk_reward_targets(entry,stop,atr,direction="BUY"):
+        risk=abs(float(entry)-float(stop)); sign=1 if direction=="BUY" else -1
+        return [float(entry)+sign*risk*m for m in (1.5,2.5,3.5)] if risk>0 else []
 
 # ═════════ CONFIG ═════════
 BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
@@ -55,20 +140,21 @@ ALERT_INTERVAL_SECONDS = max(300, int(os.getenv("ALERT_INTERVAL_SECONDS", "600")
 MAX_WATCHLIST = max(1, int(os.getenv("MAX_WATCHLIST", "100")))
 GOLD_HISTORY_INTERVAL_SECONDS = max(60, int(os.getenv("GOLD_HISTORY_INTERVAL_SECONDS", "300")))
 GOLD_MIN_HISTORY_POINTS = max(50, int(os.getenv("GOLD_MIN_HISTORY_POINTS", "50")))
-SIGNAL_MIN_SCORE = 76
-ALERT_OPPORTUNITY_MIN = 76
-ALERT_STRENGTH_MIN = 60
-ALERT_PROBABILITY_MIN = 60
-ALERT_RSI_MIN = 42
-ALERT_RSI_MAX = 74
-ALERT_MIN_TURNOVER = 0.03
+# Balanced signal policy: earlier entries are allowed, while liquidity, stop and RR checks remain.
+SIGNAL_MIN_SCORE = 66
+ALERT_OPPORTUNITY_MIN = 64
+ALERT_STRENGTH_MIN = 50
+ALERT_PROBABILITY_MIN = 50
+ALERT_RSI_MIN = 36
+ALERT_RSI_MAX = 77
+ALERT_MIN_TURNOVER = 0.008
 SIGNAL_CONFIRMATIONS_REQUIRED = 2
-SIGNAL_CONFIRM_TIMEFRAME = "1H"
-SIGNAL_FAST_TRACK_SCORE = 82
+SIGNAL_CONFIRM_TIMEFRAME = "15m"
+SIGNAL_FAST_TRACK_SCORE = 76
 
-ADX_MIN_TREND = 18
-MIN_RR_RATIO = 1.6
-MIN_TURNOVER_SIGNAL = 0.03
+ADX_MIN_TREND = 14
+MIN_RR_RATIO = 1.35
+MIN_TURNOVER_SIGNAL = 0.008
 MAX_DAILY_SIGNALS_PER_USER = max(1, min(10, int(os.getenv("MAX_DAILY_SIGNALS_PER_USER", "2"))))
 
 MARKET_SCAN_PAGES = max(1, min(10, int(os.getenv("MARKET_SCAN_PAGES", "2"))))
@@ -1224,13 +1310,17 @@ def _tf_decision(symbol, df, timeframe):
         and 47 <= rsi <= 65 and roc5 > -0.10 and roc20 > -0.80 and hist > prev_hist
         and dip >= dim and adx >= 11 and vol_ratio >= 0.75
         and not fakeout_risk and not breakout_up)
-    late_move_risk = (ema21_distance_atr > 1.75 or rsi >= 72 or roc5 >= 7.0
+    late_move_risk = (ema21_distance_atr > 2.20 or rsi >= 79 or roc5 >= 9.0
                       or (breakout_up and not breakout_confirmed))
-    standard_buy_ok = (bull >= 55 and edge >= 15 and trend in ("BULLISH","BULLISH_WEAK")
-        and structure["structure"] in ("BULLISH","TRANSITION") and 40 < rsi < 71
-        and adx >= ADX_MIN_TREND and vol_ratio >= 0.85
-        and ema21_distance_atr <= 1.75 and not fakeout_risk and not late_move_risk)
-    buy_ok = standard_buy_ok or (early_entry and bull >= 38 and edge >= 8)
+    # Standard setup accepts a developing/neutral trend when momentum and structure improve.
+    # This avoids requiring a fully mature EMA stack before the move has already happened.
+    standard_buy_ok = (bull >= 43 and edge >= 8
+        and trend in ("BULLISH","BULLISH_WEAK","NEUTRAL")
+        and structure["structure"] in ("BULLISH","TRANSITION","NEUTRAL")
+        and 36 < rsi < 76 and adx >= max(10, ADX_MIN_TREND-3)
+        and vol_ratio >= 0.65 and ema21_distance_atr <= 2.15
+        and not fakeout_risk and not late_move_risk)
+    buy_ok = standard_buy_ok or (early_entry and bull >= 34 and edge >= 6)
     sell_ok = (bear >= 55 and edge <= -15 and trend in ("BEARISH","BEARISH_WEAK")
         and structure["structure"] in ("BEARISH","TRANSITION") and 30 < rsi < 58
         and adx >= ADX_MIN_TREND and vol_ratio >= 1.00 and not fakeout_risk)
@@ -1239,9 +1329,9 @@ def _tf_decision(symbol, df, timeframe):
     if candidate == "WAIT":
         if trend not in ("BULLISH","BULLISH_WEAK"): blockers.append(f"روند {trend}")
         if structure["structure"] not in ("BULLISH","TRANSITION"): blockers.append(f"ساختار {structure['structure']}")
-        if adx < ADX_MIN_TREND: blockers.append(f"ADX {adx:.1f} < {ADX_MIN_TREND}")
-        if vol_ratio < 1.00: blockers.append(f"حجم {vol_ratio:.2f}× (≥1.00)")
-        if not (42 < rsi < 68): blockers.append(f"RSI {rsi:.1f} خارج بازه سالم")
+        if adx < max(10, ADX_MIN_TREND-3): blockers.append(f"ADX {adx:.1f} پایین است")
+        if vol_ratio < 0.65: blockers.append(f"حجم {vol_ratio:.2f}×؛ تأیید حجم ضعیف")
+        if not (36 < rsi < 76): blockers.append(f"RSI {rsi:.1f} خارج محدوده ورود")
         if late_move_risk: blockers.append("حرکت دیرهنگام/کشیدگی EMA21")
         if fakeout_risk: blockers.append("ریسک فیک‌اوت")
         if bull < 55 and bear < 55: blockers.append(f"امتیاز خرید {bull:.0f}/فروش {bear:.0f}")
@@ -1594,9 +1684,23 @@ async def _universal_crypto_prompt_analysis(symbol, tfs):
     price = _safe_float(md.get("price"))
     bullish_divergence = any(m.get(key) == "BULLISH" for m in (m1,m4,md) for key in ("divergence","macd_divergence")) or daily_div == "BULLISH"
     bearish_divergence = any(m.get(key) == "BEARISH" for m in (m1,m4,md) for key in ("divergence","macd_divergence")) or daily_div == "BEARISH"
-    buy_condition = (daily_sma50 > 0 and price > daily_sma50
-        and min(_safe_float(m1.get("rsi"), 50), _safe_float(m4.get("rsi"), 50)) < 30
-        and daily_vol_ratio > 1.0 and bullish_divergence)
+    # Independent overlay is advisory: accept either a pullback/reclaim or a momentum
+    # continuation setup; it must not demand an extreme RSI<30 on every opportunity.
+    m1_rsi = _safe_float(m1.get("rsi"), 50); m4_rsi = _safe_float(m4.get("rsi"), 50)
+    m1_price = _safe_float(m1.get("price")); m4_price = _safe_float(m4.get("price"))
+    m1_ichi = (m1.get("ichimoku") or {}).get("cloud_state")
+    m4_ichi = (m4.get("ichimoku") or {}).get("cloud_state")
+    reclaim_setup = (m1_rsi <= 58 and m4_rsi <= 68 and
+        (bullish_divergence or m1.get("obv_rising") or
+         (_safe_float(m1.get("macd_hist")) > _safe_float(m1.get("macd_hist_prev")))))
+    momentum_setup = (m1_rsi >= 48 and m1_rsi <= 72 and m4_rsi <= 74
+        and _safe_float(m1.get("macd_hist")) > 0
+        and _safe_float(m4.get("macd_hist")) >= 0
+        and m1_price > 0 and m4_price > 0
+        and (m1_ichi != "BELOW" or m4_ichi != "BELOW")
+        and daily_vol_ratio >= 0.70)
+    buy_condition = (daily_sma50 > 0 and price >= daily_sma50 * 0.97
+        and (reclaim_setup or momentum_setup))
     daily_change7 = ((price/float(daily_close.iloc[-8]))-1)*100 if len(daily_close) >= 8 and daily_close.iloc[-8] else 0
     fomo_proxy = daily_change7 >= 8
     bearish_condition = (max(_safe_float(m1.get("rsi"), 50), _safe_float(m4.get("rsi"), 50)) > 70
@@ -1706,12 +1810,13 @@ async def professional_crypto_analysis(symbol):
     structure1d = tfs.get("1D", main).get("structure")
     early_buy_weight = sum(weights[k] for k in tfs if tfs[k].get("early_entry") and k in ("15m","1H","4H"))
     bearish_regime = ("BEARISH","BEARISH_WEAK"); bullish_regime = ("BULLISH","BULLISH_WEAK")
-    early_buy_veto = (trend4 == "BEARISH" or structure4 == "BEARISH"
-        or trend1d == "BEARISH" or structure1d == "BEARISH"
-        or trend1w == "BEARISH" or bullish_trend_weight < 0.35)
-    mature_buy_veto = (trend4 not in bullish_regime or structure4 not in ("BULLISH","TRANSITION")
-        or trend1d == "BEARISH" or structure1d == "BEARISH"
-        or trend1w == "BEARISH" or bullish_trend_weight < 0.45)
+    # A single weak/bearish higher timeframe is a caution, not an automatic veto.
+    # Veto only when both 4H and 1D structure/trend are decisively bearish.
+    strong_4h_bear = (trend4 == "BEARISH" and structure4 == "BEARISH")
+    strong_1d_bear = (trend1d == "BEARISH" and structure1d == "BEARISH")
+    strong_1w_bear = (trend1w == "BEARISH" and _safe_float(tfs.get("1W", {}).get("sell_score")) >= 55)
+    early_buy_veto = (strong_4h_bear and strong_1d_bear) or (strong_1w_bear and strong_4h_bear)
+    mature_buy_veto = (strong_4h_bear and strong_1d_bear) or (strong_1w_bear and strong_4h_bear) or bullish_trend_weight < 0.20
     buy_veto = mature_buy_veto and (early_buy_weight < 0.25 or early_buy_veto)
     sell_veto = (trend4 not in bearish_regime or structure4 not in ("BEARISH","TRANSITION")
         or trend1d in bullish_regime or structure1d == "BULLISH"
@@ -1720,19 +1825,19 @@ async def professional_crypto_analysis(symbol):
     early_tfs = [v for v in entry_tfs if v.get("early_entry")]
     late_tfs = [v for v in entry_tfs if v.get("late_move_risk")]
     stretched_count = sum(1 for v in entry_tfs
-        if (_safe_float(v.get("ema21_distance_atr"), 99) > 1.90
-            or _safe_float(v.get("rsi"), 50) >= 75 or bool(v.get("late_move_risk"))))
+        if (_safe_float(v.get("ema21_distance_atr"), 99) > 2.35
+            or _safe_float(v.get("rsi"), 50) >= 80 or bool(v.get("late_move_risk"))))
     one_hour_late = bool(tfs.get("1H") and (
-        _safe_float(tfs["1H"].get("ema21_distance_atr"), 99) > 2.10
-        or _safe_float(tfs["1H"].get("rsi"), 50) >= 77))
+        _safe_float(tfs["1H"].get("ema21_distance_atr"), 99) > 2.60
+        or _safe_float(tfs["1H"].get("rsi"), 50) >= 82))
     aggregate_late_risk = one_hour_late or stretched_count >= 2
     aggregate_early_entry = len(early_tfs) >= 1 and not aggregate_late_risk
     aggregate_extension = max((_safe_float(v.get("ema21_distance_atr"), 99) for v in entry_tfs),
                               default=_safe_float(main.get("ema21_distance_atr"), 99))
     candidate = "WAIT"
-    mature_buy = bull >= 52 and edge >= 12 and buy_agreement >= 0.40 and not mature_buy_veto
-    early_buy = (bull >= 40 and edge >= 8 and early_buy_weight >= 0.15
-                 and buy_agreement >= 0.15 and not early_buy_veto)
+    mature_buy = bull >= 44 and edge >= 8 and buy_agreement >= 0.25 and not mature_buy_veto
+    early_buy = (bull >= 34 and edge >= 5 and early_buy_weight >= 0.10
+                 and buy_agreement >= 0.10 and not early_buy_veto)
     if (mature_buy or early_buy) and not buy_veto and not aggregate_late_risk and bull > bear and edge > 0:
         candidate = "BUY"
     elif bear >= 55 and edge <= -15 and sell_agreement >= 0.45 and not sell_veto and bear > bull:
@@ -1865,7 +1970,7 @@ async def professional_crypto_analysis(symbol):
         out["confluence"] = confluence
 
         # Veto: اگر Confluence پایین است، BUY ضعیف رد شود
-        if out.get("signal_candidate") == "BUY" and confluence["score"] < 45:
+        if out.get("signal_candidate") == "BUY" and confluence["score"] < 38:
             out["signal_candidate"] = "WAIT"
             out["reasons"] = list(out.get("reasons") or []) + [
                 f"❌ Confluence پایین ({confluence['score']}/100)"]
@@ -2345,31 +2450,31 @@ def _alert_candidate_ok(item, btc_metrics):
     early_entry = bool(ta.get("early_entry")); structure = str(ta.get("structure") or "UNKNOWN")
     extension = _safe_float(ta.get("ema21_distance_atr"), 99)
     if candidate != "BUY": return False
-    if trend not in ("BULLISH","BULLISH_WEAK","NEUTRAL"): return False
-    if structure == "BEARISH": return False
+    if trend not in ("BULLISH","BULLISH_WEAK","NEUTRAL","BEARISH_WEAK"): return False
+    if structure == "BEARISH" and not early_entry: return False
     volatility = _safe_float(m.get("volatility")); rank = int(m.get("rank") or 99999)
-    if volatility > 7.5 or rank > 25: return False
-    if ch24 < -3.0 or ch7 < -8.0: return False
-    if ch24 > 11.0 or ch7 > 28.0 or ch1 > 6.0: return False
-    if extension > (1.75 if early_entry else 2.00): return False
-    if rsi >= 77: return False
-    if turnover < max(0.015, ALERT_MIN_TURNOVER): return False
-    if adx < (11 if early_entry else max(14, ADX_MIN_TREND-3)): return False
-    if rr < max(1.35, MIN_RR_RATIO-0.20): return False
-    if signal_score < (45 if early_entry else 50): return False
+    if volatility > 9.0 or rank > 25: return False
+    if ch24 < -6.0 or ch7 < -16.0: return False
+    if ch24 > 15.0 or ch7 > 38.0 or ch1 > 8.0: return False
+    if extension > (2.35 if early_entry else 2.60): return False
+    if rsi >= 81: return False
+    if turnover < max(0.005, ALERT_MIN_TURNOVER): return False
+    if adx < (9 if early_entry else max(11, ADX_MIN_TREND-5)): return False
+    if rr < max(1.20, MIN_RR_RATIO-0.15): return False
+    if signal_score < (38 if early_entry else 42): return False
     if early_entry:
-        if score < max(66, ALERT_OPPORTUNITY_MIN-8): return False
-        if strength < max(52, ALERT_STRENGTH_MIN-8): return False
-        if probability < max(52, ALERT_PROBABILITY_MIN-8): return False
-        if not (40 <= rsi <= 68): return False
+        if score < max(58, ALERT_OPPORTUNITY_MIN-6): return False
+        if strength < max(44, ALERT_STRENGTH_MIN-6): return False
+        if probability < max(44, ALERT_PROBABILITY_MIN-6): return False
+        if not (35 <= rsi <= 75): return False
         if structure not in ("BULLISH","TRANSITION","NEUTRAL","UNKNOWN"): return False
     else:
         if score < ALERT_OPPORTUNITY_MIN: return False
         if strength < ALERT_STRENGTH_MIN: return False
         if probability < ALERT_PROBABILITY_MIN: return False
         if not (ALERT_RSI_MIN <= rsi <= ALERT_RSI_MAX): return False
-        if trend not in ("BULLISH","BULLISH_WEAK"): return False
-        if structure not in ("BULLISH","TRANSITION"): return False
+        if trend not in ("BULLISH","BULLISH_WEAK","NEUTRAL"): return False
+        if structure not in ("BULLISH","TRANSITION","NEUTRAL"): return False
     btc_headwind = bool(btc_metrics and not btc_metrics.get("ok"))
     if btc_headwind:
         btc_trend = str(btc_metrics.get("trend") or "")
@@ -2379,11 +2484,11 @@ def _alert_candidate_ok(item, btc_metrics):
             or (btc_trend in ("BEARISH","BEARISH_WEAK")
                 and (btc_change_24 <= -3.0 or btc_change_7 <= -6.0)))
         if severe_btc:
-            if not (score >= 88 and strength >= 72 and signal_score >= 68 and ch24 > 0 and ch7 > 0): return False
+            if not (score >= 82 and strength >= 64 and signal_score >= 58 and ch24 > 0 and ch7 > -2): return False
         else:
-            if score < ALERT_OPPORTUNITY_MIN + 4 or strength < ALERT_STRENGTH_MIN + 3: return False
+            if score < ALERT_OPPORTUNITY_MIN + 2 or strength < ALERT_STRENGTH_MIN + 1: return False
     weighted = (score*0.35 + strength*0.25 + probability*0.15 + signal_score*0.15 + min(100, rr*30)*0.10)
-    return weighted >= (57 if early_entry else 61)
+    return weighted >= (49 if early_entry else 53)
 
 async def _market_alert_scan():
     rows = await market_universe()
@@ -2554,9 +2659,9 @@ async def start(update, context):
     ensure_user(update.effective_user); uid = update.effective_user.id
     if is_blocked(uid): await update.message.reply_text("🚫 دسترسی شما محدود شده."); return
     await update.message.reply_text(
-        "🤖 به ربات تحلیلگر MARKET AI v21 Pro خوش آمدید.\n\n"
+        "🤖 به ربات تحلیلگر MARKET AI v21.1 Pro خوش آمدید.\n\n"
         "📊 تحلیل هوشمند رمزارز + طلای جهانی + طلای ۱۸ عیار\n\n"
-        "✨ نسخه حرفه‌ای با موتور Confluence و ۹ لایه تحلیلی:\n"
+        "✨ نسخه حرفه‌ای با موتور چندتایم‌فریمی و امتیازدهی متوازن:\n"
         "• 🕯 الگوهای کندلی\n• 📐 الگوهای چارت کلاسیک\n• 🌀 فیبوناچی و پیوت\n"
         "• 📊 VSA و واگرایی OBV\n• 🔗 همبستگی BTC\n• 🎯 خوشه‌بندی S/R\n"
         "• 🧭 Confluence Score\n• 📏 Position Sizing\n\n"
@@ -2570,16 +2675,16 @@ async def help_text(update, context):
     support = SUPPORT_USERNAME or "پشتیبان"
     if not support.startswith("@") and support != "پشتیبان": support = "@" + support
     await update.message.reply_text(
-        "ℹ️ <b>راهنمای MARKET AI v21 Pro</b>\n\n"
+        "ℹ️ <b>راهنمای MARKET AI v21.1 Pro</b>\n\n"
         "۱) <b>افزودن دارایی</b> — از «🪙 افزودن دارایی» نماد را وارد کنید (BTC, ZEC, XAU, GOLD18)\n\n"
         "۲) <b>قیمت لحظه‌ای</b> — رایگان و بدون اشتراک\n\n"
         "۳) <b>تحلیل تکنیکال</b> — داشبورد کامل شامل:\n"
         "  • Confluence Score (۹ لایه)\n  • الگوهای کندلی و چارت\n"
         "  • فیبوناچی و پیوت\n  • VSA و واگرایی OBV\n  • همبستگی BTC\n"
         "  • خوشه‌بندی S/R\n  • MTF تأیید\n\n"
-        "۴) <b>سیگنال معاملاتی</b> — فقط خریدهای تأییدشده با Confluence\n"
-        "  • ورود، حد ضرر، ۳ هدف، R/R، Position Sizing\n"
-        "  • اگر Confluence پایین باشد، سیگنال رد می‌شود\n\n"
+        "۴) <b>سیگنال معاملاتی</b> — فرصت‌های خرید زودهنگام و تأییدشده\n"
+        "  • ورود، حد ضرر، اهداف، R/R و مدیریت ریسک\n"
+        "  • فیلتر نقدشوندگی، جلوگیری از تعقیب رشد شارپی و بررسی BTC\n\n"
         "۵) <b>معاملات هوشمند</b> — پایش خودکار واچ‌لیست با هشدار ورود/خروج\n\n"
         "۶) <b>تست رایگان / خرید اشتراک</b>\n\n"
         "۷) <b>پشتیبانی</b> — " + support + "\n\n"
@@ -2664,12 +2769,15 @@ async def signals_menu(update, context):
             reply_markup=main_kb(uid)); return
     msg = await update.message.reply_text(
         "🔎 <b>اسکن بازار برای سیگنال خرید تأییدشده</b>\n\n"
-        "تمام بازارهای تتری بررسی می‌شوند؛ فقط ارزهایی که از فیلترهای سخت‌گیرانه عبور کنند و Confluence و تأیید زمانی لازم بگیرند نمایش داده می‌شوند.\n"
+        "بازارهای تتری نوبیتکس بر اساس نقدشوندگی غربال می‌شوند؛ ورود زودهنگام و ورود پس از اصلاح بررسی می‌شود و رشد شارپی بدون نقطه ورود مناسب حذف می‌شود.\n"
         "⏳ در حال بررسی...", parse_mode=ParseMode.HTML)
     try:
         opportunities, btc_status, observation_key = await asyncio.wait_for(_market_alert_scan(), timeout=90)
         if not opportunities:
-            await msg.edit_text("🟡 <b>سیگنال خرید معتبری وجود ندارد.</b>\n\nداده کافی برای تأیید خرید نیامد.",
+            await msg.edit_text("🟡 <b>در این نوبت سیگنال خرید تأییدشده‌ای پیدا نشد.</b>\n\n"
+                "این به معنی توقف موتور نیست؛ بازار در هر چرخه دوباره بررسی می‌شود.\n"
+                "شرایط ورود شامل مومنتوم، ساختار قیمت، نقدشوندگی، فاصله مناسب حدضرر و تأیید دومرحله‌ای است.\n"
+                "برای دیدن وضعیت هر دارایی، از «تحلیل تکنیکال» و «واچ‌لیست» استفاده کنید.",
                 parse_mode=ParseMode.HTML); return
         buy_items = []
         for item in opportunities:
@@ -2685,9 +2793,26 @@ async def signals_menu(update, context):
                                       _safe_float((x.get("m") or {}).get("probability"))), reverse=True)
         ranked = buy_items[:5]
         if not ranked:
-            await msg.edit_text("🟡 <b>در حال حاضر سیگنال خرید تأییدشده وجود ندارد.</b>\n\n"
-                f"برای صدور سیگنال، شروط باید در {SIGNAL_CONFIRMATIONS_REQUIRED} مشاهده مستقل تأیید شوند.",
-                parse_mode=ParseMode.HTML); return
+            lines = ["🟡 <b>هنوز سیگنال خرید نهایی نشده است.</b>",
+                     f"تأیید لازم: {SIGNAL_CONFIRMATIONS_REQUIRED} مشاهده مستقل | بازه بررسی: {ALERT_INTERVAL_SECONDS//60} دقیقه", ""]
+            if buy_items:
+                lines.append("🟠 <b>نامزدهای در انتظار تأیید دوم:</b>")
+                for item in buy_items[:4]:
+                    m=item.get("m") or {}; ta=m.get("ta") or {}
+                    lines.append(f"• <b>{escape(item.get('symbol','?'))}</b> | امتیاز { _safe_float(m.get('score')):.0f} | RSI {_safe_float(ta.get('rsi'),50):.1f} | تأیید {int(m.get('confirmations',0))}/{SIGNAL_CONFIRMATIONS_REQUIRED}")
+            else:
+                near=sorted(opportunities,key=lambda z:_safe_float((z.get('m') or {}).get('score')),reverse=True)[:3]
+                lines.append("<b>نزدیک‌ترین نامزدها و علت عدم ورود:</b>")
+                for item in near:
+                    m=item.get("m") or {}; ta=m.get("ta") or {}
+                    reasons=list(ta.get("signal_blockers") or [])
+                    if ta.get("signal_candidate")!="BUY":
+                        reasons=(reasons or list(ta.get("reasons") or []))[:2]
+                    else:
+                        reasons=(reasons or ["یکی از فیلترهای ریسک، نقدشوندگی یا کیفیت ورود کامل نشده"])[:2]
+                    lines.append(f"• <b>{escape(item.get('symbol','?'))}</b> — {escape('؛ '.join(map(str,reasons)))}")
+            lines.append("\nبازار در چرخه بعدی دوباره بررسی می‌شود؛ برای دیدن جزئیات هر دارایی از «تحلیل تکنیکال» استفاده کنید.")
+            await msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML); return
         lines = ["🟢 <b>سیگنال‌های خرید تأییدشده</b>",
                  f"تعداد: <b>{len(buy_items)}</b> | نمایش: <b>{len(ranked)}</b>", ""]
         lines.append("₿ BTC: " + ("مساعد" if btc_status and btc_status.get("ok") else "نامطمئن")); lines.append("")
@@ -3144,8 +3269,8 @@ SMART_SCAN_CONCURRENCY = max(1, min(6, int(os.getenv("SMART_SCAN_CONCURRENCY", "
 SMART_REENTRY_COOLDOWN_SECONDS = max(300, int(os.getenv("SMART_REENTRY_COOLDOWN_SECONDS", "1800")))
 SMART_TRAIL_ACTIVATE_PCT = max(0.30, float(os.getenv("SMART_TRAIL_ACTIVATE_PCT", "0.80")))
 SMART_TRAIL_GIVEBACK_PCT = max(0.15, float(os.getenv("SMART_TRAIL_GIVEBACK_PCT", "0.35")))
-SMART_MIN_SIGNAL_SCORE = 68
-SMART_MIN_PROBABILITY = 58
+SMART_MIN_SIGNAL_SCORE = 58
+SMART_MIN_PROBABILITY = 48
 
 def smart_trading_status(uid):
     with db() as c:
@@ -4008,7 +4133,8 @@ async def post_init(app):
     app.create_task(smart_trading_worker(app))
     app.create_task(backup_worker())
     app.create_task(market_snapshot_worker())
-    log.info("MARKET AI v21.0 PRO started | Confluence + 9 layers | cache=%s", len(CACHE))
+    log.info("MARKET AI v21.1 BALANCED started | signal_score=%s opportunity=%s rr=%s confirm=%s | cache=%s",
+             SIGNAL_MIN_SCORE, ALERT_OPPORTUNITY_MIN, MIN_RR_RATIO, SIGNAL_CONFIRMATIONS_REQUIRED, len(CACHE))
 
 async def post_shutdown(app):
     global HTTP_SESSION
@@ -4046,7 +4172,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO, receipt_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
     app.add_error_handler(error_handler)
-    log.info("MARKET AI v21.0 PRO polling started")
+    log.info("MARKET AI v21.1 PRO polling started")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
 
 if __name__ == "__main__":
